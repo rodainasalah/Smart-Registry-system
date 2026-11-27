@@ -9,7 +9,7 @@ from db import get_connection, hash_password
 
 SCHEMA = """
 DROP TABLE IF EXISTS timetable_entries, timetable_runs,
-    professor_availability, timetable, enrollments, results,
+    course_groups, professor_availability, timetable, enrollments, results,
     prerequisites, courses, rooms, professors, students,
     student_groups, admins, settings CASCADE;
 
@@ -50,6 +50,14 @@ CREATE TABLE courses (
     lecture_sessions INT NOT NULL DEFAULT 1,  -- 90-min lectures per week
     tutorial_sessions INT NOT NULL DEFAULT 1, -- 90-min tutorials per week
     professor_id INT REFERENCES professors(professor_id) ON DELETE SET NULL
+);
+
+-- Groups are prepared BEFORE student registration
+CREATE TABLE course_groups (
+    course_id INT REFERENCES courses(course_id) ON DELETE CASCADE,
+    group_no INT NOT NULL CHECK (group_no >= 1),
+    expected_students INT NOT NULL DEFAULT 0,
+    PRIMARY KEY (course_id, group_no)
 );
 
 -- course_id needs prerequisite_id to be PASSED first
@@ -165,15 +173,6 @@ def seed(cur):
                 (day, slot),
             )
 
-    # ---------- rooms ----------
-    for name, cap, lab in [
-        ("Hall G1", 45, False), ("Hall G2", 45, False),
-        ("Lab A", 45, True), ("Lab B", 45, True),
-    ]:
-        cur.execute(
-            "INSERT INTO rooms (room_name, capacity, is_lab) VALUES (%s, %s, %s)",
-            (name, cap, lab),
-        )
 
     # ---------- courses: (code, name, year, semester, credits, capacity, lab, prof) ----------
     courses = [

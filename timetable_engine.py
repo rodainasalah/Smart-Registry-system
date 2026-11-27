@@ -23,11 +23,14 @@ Quality score = max(0, 100 - 5 x SC01 - 10 x SC02)
 """
 from ortools.sat.python import cp_model
 
+
 from db import execute, get_connection, get_setting, query
+import registration_rules as rules
 
 DAYS = ["Saturday", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday"]
 
 SLOTS = [
+    
     {"id": 1, "start": "09:00", "end": "10:30"},
     {"id": 2, "start": "10:30", "end": "12:00"},
     {"id": 3, "start": "12:00", "end": "13:30"},
@@ -57,32 +60,175 @@ def load_professors():
             )
     return professors
 
+def build_expected_student_needs():
+    """
+    Calculate the courses each student is expected to take before registration.
+
+    The calculation uses:
+    - Student year
+    - Current semester
+    - Passed and failed results
+    - Missing previous-year courses
+    - Course prerequisites
+
+    Returns:
+        student_needs:
+            {
+                student_id: {
+                    "name": student name,
+                    "courses": set of course IDs,
+                    "course_details": list of eligible courses
+                }
+            }
+
+        course_demand:
+            {
+                course_id: number of students expected to take the course
+            }
+    """
+
+    students = query(
+        "SELECT student_id, name, year FROM students ORDER BY student_id"
+    )
+
+    student_needs = {}
+    course_demand = {}
+
+    for student in students:
+        student_id = student["student_id"]
+
+        # course_options already checks:
+        # semester, student year, results and prerequisites
+        options = rules.course_options(student_id)
+
+        expected_courses = [
+            course for course in options
+            if course["can_register"]
+        ]
+
+        course_ids = {
+            course["course_id"] for course in expected_courses
+        }
+
+        student_needs[student_id] = {
+            "name": student["name"],
+            "year": student["year"],
+            "courses": course_ids,
+            "course_details": expected_courses,
+        }
+
+        for course in expected_courses:
+            course_id = course["course_id"]
+            course_demand[course_id] = course_demand.get(course_id, 0) + 1
+
+    return student_needs, course_demand
 
 def build_sessions(semester):
-    """One session per (course, group, lecture/tutorial number)."""
-    sections = query(
-        "SELECT c.*, e.group_no, COUNT(*) AS size "
-        "FROM enrollments e JOIN courses c USING (course_id) "
-        "WHERE c.semester = %s "
-        "GROUP BY c.course_id, e.group_no ORDER BY c.course_code, e.group_no",
+    """
+    Build timetable sessions BEFORE student registration.
+
+    Course demand is calculated automatically from student:
+    - year
+    - passed/failed subjects
+    - prerequisites
+    - current semester
+    """
+
+    student_needs, course_demand = build_expected_student_needs()
+
+    courses = query(
+        "SELECT * FROM courses WHERE semester = %s "
+        "ORDER BY course_code",
         (semester,),
     )
 
+    rooms = query("SELECT * FROM rooms")
+
+    if not rooms:
+        return []
+
     sessions = []
-    for sec in sections:
-        for n in range(sec["lecture_sessions"]):
-            sessions.append({**sec, "type": "lecture", "needs_lab": False, "n": n + 1})
-        for n in range(sec["tutorial_sessions"]):
-            sessions.append({
-                **sec, "type": "tutorial",
-                "needs_lab": sec["requires_lab"], "n": n + 1,
-            })
 
-    for i, s in enumerate(sessions):
-        s["idx"] = i
-        s["label"] = f"{s['course_code']} G{s['group_no']} {s['type']}"
+    for course in courses:
+        cid = course["course_id"]
+
+        # Number of students expected to need this course
+        demand = course_demand.get(cid, 0)
+
+        # Nobody needs this subject this semester
+        if demand == 0:
+            continue
+
+        # Find suitable rooms for this course
+        suitable_rooms = [
+            r for r in rooms
+            if not course["requires_lab"] or r["is_lab"]
+        ]
+
+        if not suitable_rooms:
+            continue
+
+        # Largest suitable room determines group size
+        group_size = min(
+            course["capacity"],
+            max(r["capacity"] for r in suitable_rooms)
+        )
+
+        if group_size <= 0:
+            continue
+
+        # Automatically calculate required number of groups
+        import math
+        number_of_groups = math.ceil(demand / group_size)
+
+        remaining = demand
+
+        for group_no in range(1, number_of_groups + 1):
+
+            expected_size = min(group_size, remaining)
+            remaining -= expected_size
+
+            # Save/update calculated group
+            execute(
+                "INSERT INTO course_groups "
+                "(course_id, group_no, expected_students) "
+                "VALUES (%s, %s, %s) "
+                "ON CONFLICT (course_id, group_no) "
+                "DO UPDATE SET expected_students = EXCLUDED.expected_students",
+                (cid, group_no, expected_size),
+            )
+
+            # Create lectures
+            for n in range(course["lecture_sessions"]):
+                sessions.append({
+                    **course,
+                    "group_no": group_no,
+                    "size": expected_size,
+                    "type": "lecture",
+                    "needs_lab": False,
+                    "n": n + 1,
+                })
+
+            # Create tutorials
+            for n in range(course["tutorial_sessions"]):
+                sessions.append({
+                    **course,
+                    "group_no": group_no,
+                    "size": expected_size,
+                    "type": "tutorial",
+                    "needs_lab": course["requires_lab"],
+                    "n": n + 1,
+                })
+
+    for i, session in enumerate(sessions):
+        session["idx"] = i
+        session["label"] = (
+            f"{session['course_code']} "
+            f"G{session['group_no']} "
+            f"{session['type']}"
+        )
+
     return sessions
-
 
 def build_student_units(semester):
     """Students with exactly the same groups behave the same,
